@@ -1,0 +1,8 @@
+Machine_ID,Machine_Name,Machine_Type,Availability_Status
+M01,PCB Assembly Machine,Assembly,Available
+M02,Screen Installation Station,Assembly,Available
+M03,Battery Assembly Machine,Assembly,Available
+M04,Camera Installation Station,Assembly,Available
+M05,Testing Machine,Testing,Available
+M06,Quality Inspection Station,Inspection,Available
+M07,Packaging Line,Packaging,Available
