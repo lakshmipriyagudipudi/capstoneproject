@@ -18,6 +18,7 @@ from backend.ml.ai_assistant import AIProductionAssistant
 from backend.calendar.calendar_engine import CalendarEngine
 from backend.scheduling.cpsat_scheduler import CPSATScheduler
 from backend.scheduling.reoptimizer import ScheduleReoptimizer
+from backend.scheduling.fcfs_scheduler import FCFSScheduler
 from backend.validation.schedule_validator import ScheduleValidator
 from backend.simulation.simpy_simulation import SimPyDigitalTwin
 
@@ -418,6 +419,170 @@ def simulate_breakdown_and_reoptimize(req: DisruptionRequest, db: Session = Depe
     reopt_res["ai_insights"] = ai_assistant.generate_insights()
     
     return reopt_res
+
+@app.get("/api/schedules/history")
+def get_schedules_history(db: Session = Depends(get_db)):
+    """
+    Returns all schedule versions with enriched metrics:
+    - makespan, total_processing_time, efficiency (%), ops count, machines used
+    - Flags the best schedule (lowest makespan) and the most efficient one.
+    """
+    schedules = db.query(ProductionScheduleModel).order_by(ProductionScheduleModel.created_at.desc()).all()
+    macs_count = db.query(MachineModel).count() or 1
+
+    history = []
+    for s in schedules:
+        ops = db.query(ProductionScheduleOpModel).filter(
+            ProductionScheduleOpModel.schedule_id == s.schedule_id
+        ).all()
+
+        total_processing_time = round(sum(op.processing_time for op in ops), 2)
+        machines_used = len(set(op.machine_id for op in ops))
+        ops_count = len(ops)
+
+        # Efficiency = total productive time / (makespan × machines used) × 100
+        if s.makespan and s.makespan > 0 and machines_used > 0:
+            efficiency = round((total_processing_time / (s.makespan * machines_used)) * 100, 1)
+        else:
+            efficiency = 0.0
+
+        # Machine utilization breakdown per schedule
+        machine_busy = {}
+        for op in ops:
+            machine_busy[op.machine_id] = machine_busy.get(op.machine_id, 0) + op.processing_time
+        machine_utilization = {
+            m: round((t / s.makespan) * 100, 1) if s.makespan > 0 else 0
+            for m, t in machine_busy.items()
+        }
+
+        history.append({
+            "schedule_id": s.schedule_id,
+            "created_at": s.created_at,
+            "activated_at": s.activated_at,
+            "status": s.status,
+            "source": s.source,
+            "makespan": s.makespan,
+            "total_processing_time": total_processing_time,
+            "efficiency": efficiency,
+            "operations_count": ops_count,
+            "machines_used": machines_used,
+            "machine_utilization": machine_utilization,
+        })
+
+    if not history:
+        return {"history": [], "best_makespan_id": None, "best_efficiency_id": None}
+
+    # Identify best plans
+    valid = [h for h in history if h["makespan"] > 0]
+    best_makespan_id = min(valid, key=lambda x: x["makespan"])["schedule_id"] if valid else None
+    best_efficiency_id = max(valid, key=lambda x: x["efficiency"])["schedule_id"] if valid else None
+
+    # Tag each entry
+    for h in history:
+        h["is_best_makespan"] = h["schedule_id"] == best_makespan_id
+        h["is_best_efficiency"] = h["schedule_id"] == best_efficiency_id
+
+    return {
+        "history": history,
+        "best_makespan_id": best_makespan_id,
+        "best_efficiency_id": best_efficiency_id,
+        "total_schedules": len(history),
+    }
+
+def _save_schedule(db, schedule_list, makespan, source, status="DRAFT"):
+    """Helper: persist a schedule to the DB and return its ID."""
+    count = db.query(ProductionScheduleModel).count() + 1
+    sched_id = f"SCH-{datetime.now().strftime('%Y%m%d%H%M%S')}-{count:03d}"
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    new_sched = ProductionScheduleModel(
+        schedule_id=sched_id, created_at=now_str, status=status,
+        makespan=makespan, source=source
+    )
+    db.add(new_sched)
+    for task in schedule_list:
+        db.add(ProductionScheduleOpModel(
+            schedule_id=sched_id,
+            job_id=task["Job_ID"], operation_id=task["Operation_ID"],
+            operation_sequence=task["Operation_Sequence"], machine_id=task["Machine_ID"],
+            start_time=task["Start_Time"], end_time=task["End_Time"],
+            processing_time=task["Processing_Time"]
+        ))
+    db.commit()
+    return sched_id
+
+@app.post("/api/seed-history")
+def seed_diverse_history(db: Session = Depends(get_db)):
+    """
+    Generates 5 clearly different schedule variants and stores them as history entries:
+      1. FCFS Baseline Heuristic        – greedy, highest makespan
+      2. CP-SAT Fast (1s limit)         – quick solve, often suboptimal
+      3. CP-SAT with M01 Breakdown      – forced rerouting on PCB machine
+      4. CP-SAT with M03 Breakdown      – forced rerouting on Battery machine
+      5. CP-SAT Full Optimal (10s)      – best possible makespan
+    """
+    jobs_db  = db.query(JobModel).all()
+    ops_db   = db.query(OperationModel).all()
+    macs_db  = db.query(MachineModel).all()
+
+    jobs = [{"Job_ID": j.job_id, "Product_ID": j.product_id, "Quantity": j.quantity,
+              "Priority": j.priority, "Release_Date": j.release_date, "Due_Date": j.due_date}
+            for j in jobs_db]
+    ops  = [{"Operation_ID": o.operation_id, "Job_ID": o.job_id,
+              "Operation_Sequence": o.operation_sequence, "Machine_ID": o.machine_id,
+              "Processing_Time": o.processing_time} for o in ops_db]
+    macs = [{"Machine_ID": m.machine_id, "Machine_Name": m.machine_name,
+              "Machine_Type": m.machine_type, "Availability_Status": m.availability_status}
+            for m in macs_db]
+
+    created = []
+
+    # ── 1. FCFS Baseline ────────────────────────────────────────────────────────
+    cal1 = CalendarEngine(); cal1.load_calendar_and_maintenance()
+    fcfs = FCFSScheduler(jobs, ops, cal1)
+    r1 = fcfs.solve()
+    id1 = _save_schedule(db, r1["schedule"], r1["makespan"], "FCFS Heuristic Baseline (Greedy)")
+    created.append({"id": id1, "makespan": r1["makespan"], "source": "FCFS Heuristic"})
+
+    # ── 2. CP-SAT Fast – 1 s time limit (often suboptimal) ─────────────────────
+    cal2 = CalendarEngine(); cal2.load_calendar_and_maintenance()
+    cpsat_fast = CPSATScheduler(jobs, ops, macs, cal2, time_limit_seconds=1)
+    r2 = cpsat_fast.solve()
+    id2 = _save_schedule(db, r2["schedule"], r2["makespan"], "CP-SAT Quick Solve (1s limit)")
+    created.append({"id": id2, "makespan": r2["makespan"], "source": "CP-SAT 1s"})
+
+    # ── 3. CP-SAT – M01 PCB machine breakdown hrs 10-22 ─────────────────────────
+    cal3 = CalendarEngine(); cal3.load_calendar_and_maintenance()
+    cal3.forbidden_intervals.setdefault("M01", []).append((10, 22, "BREAKDOWN: PCB Machine Spindle Failure"))
+    cpsat3 = CPSATScheduler(jobs, ops, macs, cal3, time_limit_seconds=5)
+    r3 = cpsat3.solve()
+    id3 = _save_schedule(db, r3["schedule"], r3["makespan"], "CP-SAT Re-plan (M01 PCB Breakdown hrs 10–22)")
+    created.append({"id": id3, "makespan": r3["makespan"], "source": "CP-SAT M01 Breakdown"})
+
+    # ── 4. CP-SAT – M03 Battery machine breakdown hrs 5-18 ──────────────────────
+    cal4 = CalendarEngine(); cal4.load_calendar_and_maintenance()
+    cal4.forbidden_intervals.setdefault("M03", []).append((5, 18, "BREAKDOWN: Battery Assembly Conveyor Jam"))
+    cpsat4 = CPSATScheduler(jobs, ops, macs, cal4, time_limit_seconds=5)
+    r4 = cpsat4.solve()
+    id4 = _save_schedule(db, r4["schedule"], r4["makespan"], "CP-SAT Re-plan (M03 Battery Breakdown hrs 5–18)")
+    created.append({"id": id4, "makespan": r4["makespan"], "source": "CP-SAT M03 Breakdown"})
+
+    # ── 5. CP-SAT Full Optimal – 10 s ───────────────────────────────────────────
+    cal5 = CalendarEngine(); cal5.load_calendar_and_maintenance()
+    cpsat_opt = CPSATScheduler(jobs, ops, macs, cal5, time_limit_seconds=10)
+    r5 = cpsat_opt.solve()
+    id5 = _save_schedule(db, r5["schedule"], r5["makespan"], "CP-SAT Full Optimal (10s)")
+    created.append({"id": id5, "makespan": r5["makespan"], "source": "CP-SAT Optimal"})
+
+    makespans = [c["makespan"] for c in created]
+    return {
+        "message": f"Seeded {len(created)} diverse schedule variants into history.",
+        "schedules_created": created,
+        "makespan_range": {
+            "min": min(makespans),
+            "max": max(makespans),
+            "spread_hrs": round(max(makespans) - min(makespans), 1)
+        }
+    }
 
 @app.get("/api/results")
 def get_full_results(db: Session = Depends(get_db)):

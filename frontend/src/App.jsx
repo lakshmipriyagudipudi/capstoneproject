@@ -1,12 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import {
-  LineChart, Line, BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend
+  LineChart, Line, BarChart, Bar, Cell, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend
 } from 'recharts';
 
 const API_BASE = "http://127.0.0.1:8000/api";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('overview');
+
+  // Plan History State
+  const [historyData, setHistoryData] = useState(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [seeding, setSeeding] = useState(false);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -49,6 +54,10 @@ export default function App() {
     fetchDashboardData();
   }, []);
 
+  useEffect(() => {
+    if (activeTab === 'history') fetchHistory();
+  }, [activeTab]);
+
   const fetchDashboardData = async () => {
     setLoading(true);
     setError(null);
@@ -64,6 +73,37 @@ export default function App() {
       setError(err.message || "Failed to connect to FastAPI backend server");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const fetchHistory = async () => {
+    setHistoryLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/schedules/history`);
+      if (!res.ok) throw new Error(`History fetch failed: ${res.status}`);
+      const json = await res.json();
+      setHistoryData(json);
+    } catch (err) {
+      console.error("History fetch error:", err);
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const handleSeedHistory = async () => {
+    if (!window.confirm("This will generate 5 diverse schedule variants (FCFS, CP-SAT fast, breakdowns, optimal) and add them to history. Continue?")) return;
+    setSeeding(true);
+    try {
+      const res = await fetch(`${API_BASE}/seed-history`, { method: 'POST' });
+      if (!res.ok) throw new Error("Seed failed");
+      const json = await res.json();
+      setSaveSuccessMsg(`✓ ${json.message} Makespan spread: ${json.makespan_range.spread_hrs} hrs`);
+      setTimeout(() => setSaveSuccessMsg(""), 7000);
+      await fetchHistory();
+    } catch (err) {
+      alert("Seed error: " + err.message);
+    } finally {
+      setSeeding(false);
     }
   };
 
@@ -317,6 +357,7 @@ export default function App() {
           { id: 'orders', label: 'PRODUCTION ORDERS' },
           { id: 'forecast', label: 'DEMAND FORECAST' },
           { id: 'plan', label: 'PRODUCTION PLAN' },
+          { id: 'history', label: '📋 PLAN HISTORY' },
           { id: 'schedule', label: 'FACTORY SCHEDULE' },
           { id: 'monitoring', label: 'MACHINE MONITORING' },
           { id: 'twin', label: 'DIGITAL TWIN' },
@@ -850,6 +891,295 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {/* PLAN HISTORY TAB */}
+        {activeTab === 'history' && (() => {
+          const history = historyData?.history || [];
+          const bestMakespanId = historyData?.best_makespan_id;
+          const bestEfficiencyId = historyData?.best_efficiency_id;
+
+          // Bar chart data: makespan comparison sorted best → worst
+          const chartData = [...history]
+            .filter(h => h.makespan > 0)
+            .sort((a, b) => a.makespan - b.makespan)
+            .map(h => ({
+              id: h.schedule_id,
+              makespan: h.makespan,
+              efficiency: h.efficiency,
+              fill: h.schedule_id === bestMakespanId ? '#10b981' : h.status === 'ACTIVE' ? '#6366f1' : '#334155',
+            }));
+
+          const sortedByEff = [...history].filter(h => h.efficiency > 0).sort((a, b) => b.efficiency - a.efficiency);
+          const avgMakespan = history.length ? (history.reduce((s, h) => s + h.makespan, 0) / history.length).toFixed(1) : 0;
+          const avgEff = history.length ? (history.reduce((s, h) => s + h.efficiency, 0) / history.length).toFixed(1) : 0;
+          const bestPlan = history.find(h => h.schedule_id === bestMakespanId);
+          const worstMakespan = history.length ? Math.max(...history.map(h => h.makespan)) : 0;
+          const improvement = bestPlan && worstMakespan > 0 ? (((worstMakespan - bestPlan.makespan) / worstMakespan) * 100).toFixed(1) : 0;
+
+          return (
+            <div className="space-y-6">
+              {/* Header */}
+              <div className="flex justify-between items-center">
+                <h2 className="text-base font-bold text-white border-l-4 border-indigo-500 pl-3">
+                  Production Plan History &amp; Optimality Comparison
+                </h2>
+                <button
+                  onClick={fetchHistory}
+                  disabled={historyLoading}
+                  className="bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 text-white font-bold text-xs px-4 py-2 rounded transition"
+                >
+                  {historyLoading ? '⟳ Refreshing...' : '⟳ REFRESH'}
+                </button>
+              </div>
+
+              {/* Seed Banner */}
+              <div className="bg-slate-900 border border-dashed border-amber-500/40 rounded-lg p-4 flex flex-wrap justify-between items-center gap-3">
+                <div>
+                  <p className="text-sm font-bold text-white">🌱 Generate Diverse Schedule Variants</p>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Creates 5 clearly different plans — FCFS Baseline · CP-SAT Quick · M01 Breakdown · M03 Breakdown · Full Optimal — so you can compare makespans &amp; efficiencies side-by-side.
+                  </p>
+                </div>
+                <button
+                  onClick={handleSeedHistory}
+                  disabled={seeding || historyLoading}
+                  className="bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 text-white font-bold text-xs px-5 py-2.5 rounded transition shadow whitespace-nowrap"
+                >
+                  {seeding ? '⚙ Generating Plans...' : '🌱 SEED DIVERSE HISTORY'}
+                </button>
+              </div>
+
+              {historyLoading && (
+                <div className="flex items-center justify-center h-32 text-slate-400 text-sm">
+                  <div className="animate-spin rounded-full h-8 w-8 border-4 border-indigo-500 border-t-transparent mr-3"></div>
+                  Loading plan history...
+                </div>
+              )}
+
+              {!historyLoading && history.length === 0 && (
+                <div className="bg-slate-900 border border-slate-800 rounded-lg p-10 text-center text-slate-500 text-sm space-y-3">
+                  <p>No schedule history found.</p>
+                  <p className="text-xs">Click <span className="text-amber-400 font-bold">🌱 SEED DIVERSE HISTORY</span> above to generate 5 different variants instantly.</p>
+                </div>
+              )}
+
+              {!historyLoading && history.length > 0 && (
+                <>
+                  {/* KPI Summary Row */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                    <div className="bg-slate-900 p-4 rounded-lg border border-slate-800">
+                      <p className="text-slate-400 text-[10px] font-bold uppercase tracking-wider">Total Plans</p>
+                      <p className="text-2xl font-black text-white mt-1">{historyData.total_schedules}</p>
+                      <p className="text-[10px] text-slate-500 mt-0.5">All generated versions</p>
+                    </div>
+                    <div className="bg-slate-900 p-4 rounded-lg border border-emerald-500/30">
+                      <p className="text-emerald-400 text-[10px] font-bold uppercase tracking-wider">🏆 Best Makespan</p>
+                      <p className="text-2xl font-black text-emerald-400 mt-1">{bestPlan?.makespan ?? '—'} <span className="text-xs font-normal text-slate-400">hrs</span></p>
+                      <p className="text-[10px] text-emerald-500/80 mt-0.5">{bestMakespanId}</p>
+                    </div>
+                    <div className="bg-slate-900 p-4 rounded-lg border border-slate-800">
+                      <p className="text-slate-400 text-[10px] font-bold uppercase tracking-wider">Avg Makespan</p>
+                      <p className="text-2xl font-black text-indigo-400 mt-1">{avgMakespan} <span className="text-xs font-normal text-slate-400">hrs</span></p>
+                      <p className="text-[10px] text-slate-500 mt-0.5">Across all plans</p>
+                    </div>
+                    <div className="bg-slate-900 p-4 rounded-lg border border-amber-500/30">
+                      <p className="text-amber-400 text-[10px] font-bold uppercase tracking-wider">Best vs Worst</p>
+                      <p className="text-2xl font-black text-amber-400 mt-1">{improvement}%</p>
+                      <p className="text-[10px] text-slate-500 mt-0.5">Makespan improvement</p>
+                    </div>
+                  </div>
+
+                  {/* Makespan Bar Chart */}
+                  <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-3 shadow">
+                    <h3 className="text-sm font-bold text-white">Makespan Comparison — All Plans <span className="text-xs text-slate-400 font-normal">(lower = better · 🟢 Best · 🔵 Active)</span></h3>
+                    <div className="h-52 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={chartData} margin={{ top: 4, right: 10, left: 0, bottom: 20 }}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                          <XAxis dataKey="id" stroke="#64748b" tick={{ fontSize: 9 }} angle={-30} textAnchor="end" />
+                          <YAxis stroke="#64748b" tick={{ fontSize: 10 }} unit=" h" />
+                          <Tooltip
+                            contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', color: '#fff', fontSize: 11 }}
+                            formatter={(val, name) => [`${val} hrs`, 'Makespan']}
+                          />
+                          <Bar dataKey="makespan" radius={[3, 3, 0, 0]}>
+                            {chartData.map((entry, index) => (
+                              <Cell key={index} fill={entry.fill} />
+                            ))}
+                          </Bar>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+
+                  {/* Efficiency Bar Chart */}
+                  <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-3 shadow">
+                    <h3 className="text-sm font-bold text-white">Machine Efficiency Comparison <span className="text-xs text-slate-400 font-normal">(higher = better · total processing time / makespan × machines)</span></h3>
+                    <div className="h-48 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={[...chartData].sort((a, b) => b.efficiency - a.efficiency)} margin={{ top: 4, right: 10, left: 0, bottom: 20 }}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                          <XAxis dataKey="id" stroke="#64748b" tick={{ fontSize: 9 }} angle={-30} textAnchor="end" />
+                          <YAxis stroke="#64748b" tick={{ fontSize: 10 }} unit="%" domain={[0, 100]} />
+                          <Tooltip
+                            contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', color: '#fff', fontSize: 11 }}
+                            formatter={(val) => [`${val}%`, 'Efficiency']}
+                          />
+                          <Bar dataKey="efficiency" fill="#f59e0b" radius={[3, 3, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+
+                  {/* Full History Table */}
+                  <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 shadow space-y-3">
+                    <h3 className="text-sm font-bold text-white">Full Schedule History Log</h3>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs text-slate-300">
+                        <thead className="bg-slate-800 text-slate-400 uppercase text-[10px]">
+                          <tr>
+                            <th className="p-3">Rank</th>
+                            <th className="p-3">Schedule ID</th>
+                            <th className="p-3">Created At</th>
+                            <th className="p-3">Status</th>
+                            <th className="p-3">Source</th>
+                            <th className="p-3">Makespan</th>
+                            <th className="p-3">Efficiency</th>
+                            <th className="p-3">Total Proc. Time</th>
+                            <th className="p-3">Ops</th>
+                            <th className="p-3">Machines</th>
+                            <th className="p-3">Badges</th>
+                            <th className="p-3">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800">
+                          {[...history].sort((a, b) => a.makespan - b.makespan).map((h, idx) => (
+                            <tr
+                              key={h.schedule_id}
+                              className={
+                                h.is_best_makespan
+                                  ? 'bg-emerald-500/10 border-l-2 border-emerald-500'
+                                  : h.status === 'ACTIVE'
+                                  ? 'bg-indigo-500/10 border-l-2 border-indigo-500'
+                                  : 'hover:bg-slate-800/50'
+                              }
+                            >
+                              <td className="p-3 font-black text-slate-300">#{idx + 1}</td>
+                              <td className="p-3 font-bold text-indigo-400">{h.schedule_id}</td>
+                              <td className="p-3 text-slate-400">{h.created_at}</td>
+                              <td className="p-3">
+                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                  h.status === 'ACTIVE' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                  : h.status === 'DRAFT' ? 'bg-indigo-500/20 text-indigo-400 border border-indigo-500/30'
+                                  : 'bg-slate-800 text-slate-400'}`}>
+                                  ● {h.status}
+                                </span>
+                              </td>
+                              <td className="p-3 text-slate-400 max-w-[160px] truncate" title={h.source}>{h.source}</td>
+                              <td className="p-3">
+                                <span className={`font-black text-sm ${h.is_best_makespan ? 'text-emerald-400' : 'text-white'}`}>
+                                  {h.makespan}
+                                </span>
+                                <span className="text-slate-500 text-[10px] ml-1">hrs</span>
+                              </td>
+                              <td className="p-3">
+                                <div className="flex items-center gap-2">
+                                  <div className="w-16 bg-slate-800 rounded-full h-1.5 overflow-hidden">
+                                    <div
+                                      className={`h-1.5 rounded-full ${h.efficiency >= 70 ? 'bg-emerald-500' : h.efficiency >= 40 ? 'bg-amber-500' : 'bg-red-500'}`}
+                                      style={{ width: `${Math.min(100, h.efficiency)}%` }}
+                                    />
+                                  </div>
+                                  <span className={`font-bold text-xs ${h.is_best_efficiency ? 'text-amber-400' : 'text-slate-300'}`}>
+                                    {h.efficiency}%
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="p-3 text-slate-400">{h.total_processing_time} hrs</td>
+                              <td className="p-3 text-slate-300">{h.operations_count}</td>
+                              <td className="p-3 text-slate-300">{h.machines_used}</td>
+                              <td className="p-3 space-x-1">
+                                {h.is_best_makespan && (
+                                  <span className="px-1.5 py-0.5 bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded text-[10px] font-bold">🏆 BEST</span>
+                                )}
+                                {h.is_best_efficiency && (
+                                  <span className="px-1.5 py-0.5 bg-amber-500/20 text-amber-400 border border-amber-500/30 rounded text-[10px] font-bold">⚡ TOP EFF</span>
+                                )}
+                                {h.status === 'ACTIVE' && (
+                                  <span className="px-1.5 py-0.5 bg-indigo-500/20 text-indigo-400 border border-indigo-500/30 rounded text-[10px] font-bold">● LIVE</span>
+                                )}
+                              </td>
+                              <td className="p-3">
+                                {h.status !== 'ACTIVE' ? (
+                                  <button
+                                    onClick={() => handleActivateSchedule(h.schedule_id)}
+                                    disabled={activating}
+                                    className="bg-emerald-700 hover:bg-emerald-600 text-white font-bold text-[10px] px-3 py-1 rounded shadow transition whitespace-nowrap"
+                                  >
+                                    SET ACTIVE
+                                  </button>
+                                ) : (
+                                  <span className="text-emerald-400 font-bold text-[10px]">✓ ACTIVE PLAN</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* Per-Plan Machine Utilization Breakdown */}
+                  {bestPlan && (
+                    <div className="bg-slate-900 p-5 rounded-lg border border-emerald-500/20 shadow space-y-3">
+                      <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                        🏆 Best Plan Deep-Dive — <span className="text-emerald-400">{bestMakespanId}</span>
+                        <span className="text-xs text-slate-400 font-normal">Lowest makespan · {bestPlan.efficiency}% efficiency</span>
+                      </h3>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                        <div className="bg-slate-800 p-3 rounded border border-slate-700">
+                          <p className="text-slate-400 font-bold uppercase text-[10px]">Makespan</p>
+                          <p className="text-xl font-black text-emerald-400 mt-1">{bestPlan.makespan} hrs</p>
+                        </div>
+                        <div className="bg-slate-800 p-3 rounded border border-slate-700">
+                          <p className="text-slate-400 font-bold uppercase text-[10px]">Efficiency</p>
+                          <p className="text-xl font-black text-amber-400 mt-1">{bestPlan.efficiency}%</p>
+                        </div>
+                        <div className="bg-slate-800 p-3 rounded border border-slate-700">
+                          <p className="text-slate-400 font-bold uppercase text-[10px]">Operations</p>
+                          <p className="text-xl font-black text-white mt-1">{bestPlan.operations_count}</p>
+                        </div>
+                        <div className="bg-slate-800 p-3 rounded border border-slate-700">
+                          <p className="text-slate-400 font-bold uppercase text-[10px]">Source</p>
+                          <p className="text-sm font-bold text-indigo-400 mt-1 leading-tight">{bestPlan.source}</p>
+                        </div>
+                      </div>
+                      {bestPlan.machine_utilization && Object.keys(bestPlan.machine_utilization).length > 0 && (
+                        <div>
+                          <p className="text-[10px] text-slate-400 uppercase font-bold mb-2">Machine Utilization in Best Plan</p>
+                          <div className="space-y-1.5">
+                            {Object.entries(bestPlan.machine_utilization).sort((a, b) => b[1] - a[1]).map(([m, util]) => (
+                              <div key={m} className="flex items-center gap-3 text-xs">
+                                <span className="w-10 font-bold text-slate-300">{m}</span>
+                                <div className="flex-1 bg-slate-800 rounded-full h-2 overflow-hidden">
+                                  <div
+                                    className={`h-2 rounded-full ${util >= 70 ? 'bg-emerald-500' : util >= 40 ? 'bg-amber-500' : 'bg-red-400'}`}
+                                    style={{ width: `${Math.min(100, util)}%` }}
+                                  />
+                                </div>
+                                <span className="w-14 text-right font-bold text-slate-300">{util}%</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })()}
 
         {/* 9. AI ASSISTANT */}
         {activeTab === 'assistant' && (
