@@ -12,6 +12,12 @@ export default function App() {
   const [historyData, setHistoryData] = useState(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [seeding, setSeeding] = useState(false);
+
+  // Machine Monitoring State
+  const [machineMonitoring, setMachineMonitoring] = useState(null);
+  const [monitoringLoading, setMonitoringLoading] = useState(false);
+  const [selectedMachineId, setSelectedMachineId] = useState(null);
+  const [machineHistoryTab, setMachineHistoryTab] = useState('runs'); // 'runs' | 'maintenance' | 'operations'
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -56,6 +62,7 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab === 'history') fetchHistory();
+    if (activeTab === 'monitoring') fetchMachineMonitoring();
   }, [activeTab]);
 
   const fetchDashboardData = async () => {
@@ -87,6 +94,23 @@ export default function App() {
       console.error("History fetch error:", err);
     } finally {
       setHistoryLoading(false);
+    }
+  };
+
+  const fetchMachineMonitoring = async () => {
+    setMonitoringLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/machines/monitoring`);
+      if (!res.ok) throw new Error(`Machine monitoring fetch failed: ${res.status}`);
+      const json = await res.json();
+      setMachineMonitoring(json);
+      if (json.machines?.length && !selectedMachineId) {
+        setSelectedMachineId(json.machines[0].machine_id);
+      }
+    } catch (err) {
+      console.error("Machine monitoring fetch error:", err);
+    } finally {
+      setMonitoringLoading(false);
     }
   };
 
@@ -527,37 +551,236 @@ export default function App() {
         )}
 
         {/* 3. DEMAND FORECAST */}
-        {activeTab === 'forecast' && (
-          <div className="space-y-6">
-            <h2 className="text-base font-bold text-white border-l-4 border-indigo-500 pl-3">Demand Forecast & Product Requirements</h2>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {forecast?.future_forecast && Object.entries(forecast.future_forecast).map(([prod, val]) => (
-                <div key={prod} className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-2">
-                  <p className="text-xs font-bold text-slate-400 uppercase">{prod === 'P01' ? 'Smartphone X1 (P01)' : prod === 'P02' ? 'Smartphone X2 (P02)' : 'Smartphone X3 (P03)'}</p>
-                  <p className="text-3xl font-black text-indigo-400">{val} units</p>
-                  <p className="text-[10px] text-slate-500">Forecasted Demand Horizon</p>
-                </div>
-              ))}
-            </div>
+        {activeTab === 'forecast' && (() => {
+          const exp = forecast?.explanation;
+          const opFc = forecast?.operational_forecast;
+          const schedFc = opFc?.schedule_forecast;
+          const macUtilFc = opFc?.machine_utilization_forecast || [];
+          const prodExp = exp?.product_explanations || {};
 
-            <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-4 shadow">
-              <h3 className="text-sm font-bold text-white">Historical Demand vs Random Forest Predicted Demand</h3>
-              <div className="h-64 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={testResults.slice(0, 30)}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                    <XAxis dataKey="Date" stroke="#64748b" tick={{ fontSize: 10 }} />
-                    <YAxis stroke="#64748b" tick={{ fontSize: 10 }} />
-                    <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', color: '#fff' }} />
-                    <Legend wrapperStyle={{ fontSize: '11px' }} />
-                    <Line type="monotone" dataKey="Historical_Demand" name="Actual Historical Demand" stroke="#f59e0b" strokeWidth={2} dot={false} />
-                    <Line type="monotone" dataKey="RF_Prediction" name="Random Forest Demand Forecast" stroke="#10b981" strokeWidth={2} dot={false} />
-                  </LineChart>
-                </ResponsiveContainer>
+          return (
+            <div className="space-y-6">
+              <div className="flex flex-wrap justify-between items-center gap-3">
+                <h2 className="text-base font-bold text-white border-l-4 border-indigo-500 pl-3">
+                  Demand Forecast, Machine Utilisation &amp; Schedule Projection
+                </h2>
+                {exp && (
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="px-2.5 py-1 bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 rounded font-bold">
+                      Model Accuracy (R²): {exp.model_accuracy_r2}%
+                    </span>
+                    <span className="px-2.5 py-1 bg-slate-800 text-slate-300 border border-slate-700 rounded font-bold">
+                      Avg Error: ±{exp.model_accuracy_mae} units
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Plain-English Overall Forecast Summary */}
+              {exp?.overall_summary && (
+                <div className="bg-indigo-950/40 border border-indigo-500/30 p-4 rounded-lg space-y-3">
+                  <div className="flex items-start gap-3">
+                    <span className="text-xl">🧠</span>
+                    <div className="space-y-1">
+                      <p className="text-xs font-bold text-indigo-300 uppercase">What This Forecast Means (Plain-English Summary)</p>
+                      <p className="text-xs text-slate-200 leading-relaxed">{exp.overall_summary}</p>
+                    </div>
+                  </div>
+                  {exp.top_3_drivers?.length > 0 && (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-indigo-500/20">
+                      {exp.top_3_drivers.map((d, idx) => (
+                        <div key={d.feature} className="bg-slate-900/80 p-2.5 rounded border border-slate-800">
+                          <div className="flex justify-between text-[11px] mb-1">
+                            <span className="text-slate-300 font-bold">#{idx + 1} {d.label}</span>
+                            <span className="text-emerald-400 font-bold">{d.importance}%</span>
+                          </div>
+                          <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+                            <div className="bg-indigo-500 h-1.5 rounded-full" style={{ width: `${Math.min(100, d.importance)}%` }} />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Product Demand Cards with Plain-English Explanation */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                {forecast?.future_forecast && Object.entries(forecast.future_forecast).map(([prod, val]) => {
+                  const pe = prodExp[prod];
+                  const prodLabel = prod === 'P01' ? 'Smartphone X1 (P01)' : prod === 'P02' ? 'Smartphone X2 (P02)' : 'Smartphone X3 (P03)';
+                  return (
+                    <div key={prod} className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-3">
+                      <div className="flex justify-between items-start gap-2">
+                        <div>
+                          <p className="text-xs font-bold text-slate-400 uppercase">{prodLabel}</p>
+                          <p className="text-3xl font-black text-indigo-400 mt-1">{val} units</p>
+                        </div>
+                        {pe && (
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            pe.trend_icon === '↑' ? 'bg-emerald-500/20 text-emerald-400' :
+                            pe.trend_icon === '↓' ? 'bg-rose-500/20 text-rose-400' :
+                            'bg-slate-800 text-slate-300'
+                          }`}>
+                            {pe.trend_icon} {pe.trend_direction.split(' ')[0]}
+                          </span>
+                        )}
+                      </div>
+
+                      {pe ? (
+                        <>
+                          <div className="grid grid-cols-2 gap-2 text-[11px] bg-slate-800/70 p-2.5 rounded">
+                            <div>
+                              <span className="text-slate-400 block text-[9px] uppercase">Last Actual</span>
+                              <span className="font-bold text-white">{pe.last_actual_demand} units</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[9px] uppercase">7-Day Avg</span>
+                              <span className="font-bold text-sky-400">{pe.rolling_7day_avg} units</span>
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-slate-300 leading-relaxed">{pe.narrative}</p>
+                        </>
+                      ) : (
+                        <p className="text-[10px] text-slate-500">Forecasted Demand Horizon</p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Schedule Forecast Section */}
+              {schedFc && (
+                <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-4">
+                  <div className="flex flex-wrap justify-between items-center gap-2">
+                    <h3 className="text-sm font-bold text-white uppercase">📅 Schedule Forecast (Impact on Production Plan)</h3>
+                    <span className="text-[11px] text-slate-400">Projected via Calendar-Aware CP-SAT Solver</span>
+                  </div>
+
+                  <p className="text-xs text-slate-200 bg-slate-800/80 p-3.5 rounded border border-slate-700 leading-relaxed">
+                    {schedFc.summary}
+                  </p>
+
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
+                    <div className="bg-slate-800 p-3.5 rounded border border-slate-700">
+                      <span className="text-[10px] text-slate-400 uppercase block">Projected Makespan</span>
+                      <span className="text-xl font-black text-emerald-400">{schedFc.projected_makespan_hrs} hrs</span>
+                      <span className="text-[10px] text-slate-400 block mt-0.5">
+                        Current: {schedFc.current_makespan_hrs} hrs ({schedFc.makespan_delta_hrs >= 0 ? `+${schedFc.makespan_delta_hrs}` : schedFc.makespan_delta_hrs}h)
+                      </span>
+                    </div>
+                    <div className="bg-slate-800 p-3.5 rounded border border-slate-700">
+                      <span className="text-[10px] text-slate-400 uppercase block">Projected Jobs &amp; Ops</span>
+                      <span className="text-xl font-black text-white">{schedFc.projected_jobs_count} jobs</span>
+                      <span className="text-[10px] text-slate-400 block mt-0.5">{schedFc.projected_operations_count} operations ({schedFc.total_forecasted_units} units)</span>
+                    </div>
+                    <div className="bg-slate-800 p-3.5 rounded border border-slate-700">
+                      <span className="text-[10px] text-slate-400 uppercase block">Total Machine Work</span>
+                      <span className="text-xl font-black text-sky-400">{schedFc.projected_total_work_hours} hrs</span>
+                      <span className="text-[10px] text-slate-400 block mt-0.5">~{schedFc.estimated_calendar_days} calendar days</span>
+                    </div>
+                    <div className="bg-slate-800 p-3.5 rounded border border-slate-700">
+                      <span className="text-[10px] text-slate-400 uppercase block">Forecasted Bottleneck</span>
+                      <span className="text-xl font-black text-amber-400">{schedFc.projected_bottleneck_machine}</span>
+                      <span className="text-[10px] text-slate-400 block mt-0.5">Avg Floor Util: {schedFc.projected_avg_utilization_pct}%</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Machine Utilisation Forecast (Chart + Table) */}
+              {macUtilFc.length > 0 && (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  <div className="lg:col-span-6 bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-3">
+                    <h3 className="text-sm font-bold text-white">Forecasted vs Current Machine Utilisation (%)</h3>
+                    <p className="text-[11px] text-slate-400">
+                      Compares how busy each workstation cell is today against the predicted demand workload.
+                    </p>
+                    <div className="h-64 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={macUtilFc}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                          <XAxis dataKey="machine_id" stroke="#94a3b8" fontSize={11} />
+                          <YAxis stroke="#94a3b8" fontSize={11} unit="%" />
+                          <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', fontSize: '12px' }} />
+                          <Legend wrapperStyle={{ fontSize: '11px' }} />
+                          <Bar dataKey="current_utilization_pct" name="Current Utilisation %" fill="#64748b" radius={[4, 4, 0, 0]} />
+                          <Bar dataKey="projected_utilization_pct" name="Forecasted Utilisation %" fill="#10b981" radius={[4, 4, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-6 bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-3">
+                    <h3 className="text-sm font-bold text-white">Machine Capacity &amp; Load Outlook</h3>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-800 text-slate-400 uppercase text-[10px]">
+                          <tr>
+                            <th className="p-2.5">Machine</th>
+                            <th className="p-2.5">Work</th>
+                            <th className="p-2.5">Current</th>
+                            <th className="p-2.5">Forecast</th>
+                            <th className="p-2.5">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800">
+                          {macUtilFc.map(m => (
+                            <tr key={m.machine_id} className="hover:bg-slate-800/50">
+                              <td className="p-2.5">
+                                <p className="font-bold text-white">{m.machine_id} — {m.machine_name}</p>
+                                <p className="text-[10px] text-slate-400">{m.machine_type} · {m.projected_operations_count} ops</p>
+                              </td>
+                              <td className="p-2.5 text-sky-400 font-bold">{m.projected_workload_hours} hrs</td>
+                              <td className="p-2.5 text-slate-400">{m.current_utilization_pct}%</td>
+                              <td className="p-2.5 font-bold text-emerald-400">
+                                {m.projected_utilization_pct}%
+                                <span className={`ml-1 text-[10px] ${m.utilization_delta_pct >= 0 ? 'text-amber-400' : 'text-sky-400'}`}>
+                                  ({m.utilization_delta_pct >= 0 ? `+${m.utilization_delta_pct}` : m.utilization_delta_pct}%)
+                                </span>
+                              </td>
+                              <td className="p-2.5">
+                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                  m.load_status === 'High Load' ? 'bg-amber-500/20 text-amber-300' :
+                                  m.load_status === 'Moderate Load' ? 'bg-indigo-500/20 text-indigo-300' :
+                                  m.load_status === 'Light Load' ? 'bg-emerald-500/20 text-emerald-300' :
+                                  'bg-slate-800 text-slate-400'
+                                }`}>
+                                  {m.load_status}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Historical vs Random Forest Demand Chart */}
+              <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-4 shadow">
+                <div>
+                  <h3 className="text-sm font-bold text-white">Historical Demand vs Random Forest Predicted Demand</h3>
+                  <p className="text-[11px] text-slate-400">Backtest comparison showing how closely the AI model tracks actual historical orders.</p>
+                </div>
+                <div className="h-64 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={testResults.slice(0, 30)}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                      <XAxis dataKey="Date" stroke="#64748b" tick={{ fontSize: 10 }} />
+                      <YAxis stroke="#64748b" tick={{ fontSize: 10 }} />
+                      <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', color: '#fff' }} />
+                      <Legend wrapperStyle={{ fontSize: '11px' }} />
+                      <Line type="monotone" dataKey="Historical_Demand" name="Actual Historical Demand" stroke="#f59e0b" strokeWidth={2} dot={false} />
+                      <Line type="monotone" dataKey="RF_Prediction" name="Random Forest Demand Forecast" stroke="#10b981" strokeWidth={2} dot={false} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* 4. PRODUCTION PLAN */}
         {activeTab === 'plan' && (
@@ -664,38 +887,409 @@ export default function App() {
         )}
 
         {/* 6. MACHINE MONITORING */}
-        {activeTab === 'monitoring' && (
-          <div className="space-y-6">
-            <h2 className="text-base font-bold text-white border-l-4 border-indigo-500 pl-3">Workstation Cells & Factory Calendar</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-3">
-                <h3 className="text-sm font-bold text-white uppercase">Workstation Cells</h3>
-                <div className="space-y-2 text-xs">
-                  {machines?.map(m => (
-                    <div key={m.Machine_ID} className="bg-slate-800 p-3 rounded border border-slate-700 flex justify-between items-center">
-                      <div>
-                        <p className="font-bold text-white">{m.Machine_ID} — {m.Machine_Name}</p>
-                        <p className="text-slate-400 text-[10px]">{m.Machine_Type} Workstation</p>
-                      </div>
-                      <span className="px-2 py-0.5 bg-emerald-500/20 text-emerald-400 rounded font-bold text-[10px]">
-                        ● {m.Availability_Status}
-                      </span>
-                    </div>
-                  ))}
+        {activeTab === 'monitoring' && (() => {
+          const monSummary = machineMonitoring?.summary;
+          const monMachines = machineMonitoring?.machines || [];
+          const selectedMachine = monMachines.find(m => m.machine_id === selectedMachineId) || monMachines[0] || null;
+          const effTrendData = selectedMachine
+            ? [...(selectedMachine.schedule_history || [])].reverse().map((s, idx) => ({
+                run: `#${idx + 1}`,
+                schedule_id: s.schedule_id,
+                efficiency: s.efficiency_pct,
+                workload: s.workload_hours,
+              }))
+            : [];
+
+          return (
+            <div className="space-y-6">
+              <div className="flex flex-wrap justify-between items-center gap-3">
+                <h2 className="text-base font-bold text-white border-l-4 border-indigo-500 pl-3">
+                  Machine Monitoring, Efficiencies, Workloads &amp; History
+                </h2>
+                <button
+                  onClick={fetchMachineMonitoring}
+                  disabled={monitoringLoading}
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded border border-slate-700 transition"
+                >
+                  {monitoringLoading ? 'Refreshing...' : '↻ Refresh Telemetry'}
+                </button>
+              </div>
+
+              {/* Summary KPIs */}
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <div className="bg-slate-900 p-4 rounded-lg border border-slate-800">
+                  <p className="text-[10px] text-slate-400 uppercase font-bold">Workstation Cells</p>
+                  <p className="text-2xl font-black text-white mt-1">{monSummary?.total_machines ?? machines?.length ?? 0}</p>
+                  <p className="text-[11px] text-slate-400 mt-1">Active Schedule: {monSummary?.active_schedule_id || 'N/A'}</p>
+                </div>
+                <div className="bg-slate-900 p-4 rounded-lg border border-slate-800">
+                  <p className="text-[10px] text-slate-400 uppercase font-bold">Total Active Workload</p>
+                  <p className="text-2xl font-black text-indigo-400 mt-1">{monSummary?.total_active_workload_hours ?? 0} hrs</p>
+                  <p className="text-[11px] text-slate-400 mt-1">Makespan: {monSummary?.active_makespan ?? 0} hrs</p>
+                </div>
+                <div className="bg-slate-900 p-4 rounded-lg border border-slate-800">
+                  <p className="text-[10px] text-slate-400 uppercase font-bold">Avg Machine Efficiency</p>
+                  <p className="text-2xl font-black text-emerald-400 mt-1">{monSummary?.avg_active_efficiency_pct ?? 0}%</p>
+                  <p className="text-[11px] text-slate-400 mt-1">Across active floor cells</p>
+                </div>
+                <div className="bg-slate-900 p-4 rounded-lg border border-slate-800">
+                  <p className="text-[10px] text-slate-400 uppercase font-bold">Bottleneck &amp; Events</p>
+                  <p className="text-2xl font-black text-amber-400 mt-1">{monSummary?.bottleneck_machine_id || 'N/A'}</p>
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    {monSummary?.total_maintenance_events ?? 0} Maint · {monSummary?.total_disruptions ?? 0} Breakdowns
+                  </p>
                 </div>
               </div>
 
-              <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-3">
-                <h3 className="text-sm font-bold text-white uppercase">Factory Availability Rules</h3>
-                <div className="bg-slate-800 p-4 rounded text-xs space-y-2 text-slate-300">
-                  <p>⏱️ <strong>Shift Hours:</strong> 09:00 AM – 17:00 PM (Mon–Fri)</p>
-                  <p>🍱 <strong>Lunch Break:</strong> 13:00 PM – 14:00 PM (Daily)</p>
-                  <p>🔧 <strong>Maintenance MT001:</strong> M02 (15:00–16:00)</p>
+              {/* Charts Row: Efficiency & Workload */}
+              {monMachines.length > 0 && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  <div className="bg-slate-900 p-5 rounded-lg border border-slate-800">
+                    <h3 className="text-xs font-bold text-white uppercase mb-3">
+                      Machine Efficiency (Active vs Historical Avg %)
+                    </h3>
+                    <div className="h-56">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={monMachines}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                          <XAxis dataKey="machine_id" stroke="#94a3b8" fontSize={11} />
+                          <YAxis stroke="#94a3b8" fontSize={11} unit="%" />
+                          <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', fontSize: '12px' }} />
+                          <Legend wrapperStyle={{ fontSize: '11px' }} />
+                          <Bar dataKey="active_efficiency_pct" name="Active Efficiency %" fill="#10b981" radius={[4, 4, 0, 0]} />
+                          <Bar dataKey="avg_efficiency_pct" name="Historical Avg %" fill="#6366f1" radius={[4, 4, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-900 p-5 rounded-lg border border-slate-800">
+                    <h3 className="text-xs font-bold text-white uppercase mb-3">
+                      Machine Workload Distribution (Active vs Queued Hours)
+                    </h3>
+                    <div className="h-56">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={monMachines}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                          <XAxis dataKey="machine_id" stroke="#94a3b8" fontSize={11} />
+                          <YAxis stroke="#94a3b8" fontSize={11} unit="h" />
+                          <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', fontSize: '12px' }} />
+                          <Legend wrapperStyle={{ fontSize: '11px' }} />
+                          <Bar dataKey="active_workload_hours" name="Active Workload (hrs)" fill="#38bdf8" radius={[4, 4, 0, 0]} />
+                          <Bar dataKey="queued_workload_hours" name="Queued Workload (hrs)" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Workstation Cells List + Selected Machine Deep-Dive */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                {/* Left Column: Machine Cards */}
+                <div className="lg:col-span-5 space-y-4">
+                  <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-3">
+                    <h3 className="text-sm font-bold text-white uppercase">Workstation Cells (Select to Inspect)</h3>
+                    <div className="space-y-2.5 text-xs">
+                      {monMachines.map(m => {
+                        const isSelected = selectedMachine?.machine_id === m.machine_id;
+                        const isBottleneck = monSummary?.bottleneck_machine_id === m.machine_id;
+                        return (
+                          <button
+                            key={m.machine_id}
+                            type="button"
+                            onClick={() => setSelectedMachineId(m.machine_id)}
+                            className={`w-full text-left p-3.5 rounded-lg border transition ${
+                              isSelected
+                                ? 'bg-indigo-950/60 border-indigo-500 shadow-lg'
+                                : 'bg-slate-800/80 border-slate-700 hover:border-slate-500'
+                            }`}
+                          >
+                            <div className="flex justify-between items-start gap-2">
+                              <div>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <p className="font-bold text-white">{m.machine_id} — {m.machine_name}</p>
+                                  {isBottleneck && (
+                                    <span className="px-1.5 py-0.5 bg-amber-500/20 text-amber-300 rounded text-[9px] font-bold uppercase">
+                                      Bottleneck
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-slate-400 text-[10px] mt-0.5">{m.machine_type} Workstation · Cap: {m.capacity}</p>
+                              </div>
+                              <span className="px-2 py-0.5 bg-emerald-500/20 text-emerald-400 rounded font-bold text-[10px] shrink-0">
+                                ● {m.availability_status}
+                              </span>
+                            </div>
+
+                            <p className="text-slate-300 text-[11px] mt-2 line-clamp-2">{m.description}</p>
+
+                            <div className="grid grid-cols-3 gap-2 mt-3 pt-2 border-t border-slate-700/70 text-[11px]">
+                              <div>
+                                <span className="text-slate-400 block text-[9px] uppercase">Efficiency</span>
+                                <span className="font-bold text-emerald-400">{m.active_efficiency_pct}%</span>
+                                <span className="text-slate-500 text-[10px]"> (avg {m.avg_efficiency_pct}%)</span>
+                              </div>
+                              <div>
+                                <span className="text-slate-400 block text-[9px] uppercase">Workload</span>
+                                <span className="font-bold text-sky-400">{m.active_workload_hours} hrs</span>
+                              </div>
+                              <div>
+                                <span className="text-slate-400 block text-[9px] uppercase">Ops / Share</span>
+                                <span className="font-bold text-slate-200">{m.active_operations_count} ops ({m.workload_share_pct}%)</span>
+                              </div>
+                            </div>
+
+                            <div className="w-full bg-slate-900 h-1.5 rounded-full overflow-hidden mt-2">
+                              <div
+                                className={`h-1.5 rounded-full ${isBottleneck ? 'bg-amber-400' : 'bg-emerald-500'}`}
+                                style={{ width: `${Math.min(100, m.active_efficiency_pct)}%` }}
+                              />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Factory Availability Rules */}
+                  <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-3">
+                    <h3 className="text-sm font-bold text-white uppercase">Factory Availability Rules</h3>
+                    <div className="bg-slate-800 p-4 rounded text-xs space-y-2 text-slate-300">
+                      <p>⏱️ <strong>Shift Hours:</strong> 09:00 AM – 17:00 PM (Mon–Fri)</p>
+                      <p>🍱 <strong>Lunch Break:</strong> 13:00 PM – 14:00 PM (Daily)</p>
+                      <p>🔧 <strong>Maintenance MT001:</strong> M02 (15:00–16:00)</p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Right Column: Selected Machine Deep-Dive & History */}
+                <div className="lg:col-span-7 space-y-4">
+                  {selectedMachine ? (
+                    <div className="bg-slate-900 p-5 rounded-lg border border-slate-800 space-y-5">
+                      <div className="flex flex-wrap justify-between items-start gap-3 border-b border-slate-800 pb-4">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="px-2 py-0.5 bg-indigo-500/20 text-indigo-300 rounded text-xs font-bold">
+                              {selectedMachine.machine_id}
+                            </span>
+                            <h3 className="text-base font-bold text-white">{selectedMachine.machine_name}</h3>
+                          </div>
+                          <p className="text-xs text-slate-400 mt-1">
+                            Type: <strong className="text-slate-200">{selectedMachine.machine_type}</strong> · Status:{' '}
+                            <strong className="text-emerald-400">{selectedMachine.availability_status}</strong> · Capacity:{' '}
+                            <strong className="text-slate-200">{selectedMachine.capacity} unit</strong>
+                          </p>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[10px] uppercase text-slate-400 block">Peak Efficiency</span>
+                          <span className="text-lg font-black text-emerald-400">{selectedMachine.peak_efficiency_pct}%</span>
+                        </div>
+                      </div>
+
+                      {/* Machine Description */}
+                      <div className="bg-slate-800/70 p-4 rounded-lg border border-slate-700/80">
+                        <p className="text-[10px] font-bold uppercase text-indigo-400 mb-1">Machine Description &amp; Role</p>
+                        <p className="text-xs text-slate-200 leading-relaxed">{selectedMachine.description}</p>
+                      </div>
+
+                      {/* Efficiency & Workload Stats */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                        <div className="bg-slate-800 p-3 rounded border border-slate-700">
+                          <span className="text-[10px] text-slate-400 uppercase block">Active Efficiency</span>
+                          <span className="text-lg font-black text-emerald-400">{selectedMachine.active_efficiency_pct}%</span>
+                        </div>
+                        <div className="bg-slate-800 p-3 rounded border border-slate-700">
+                          <span className="text-[10px] text-slate-400 uppercase block">Historical Avg</span>
+                          <span className="text-lg font-black text-indigo-400">{selectedMachine.avg_efficiency_pct}%</span>
+                        </div>
+                        <div className="bg-slate-800 p-3 rounded border border-slate-700">
+                          <span className="text-[10px] text-slate-400 uppercase block">Active Workload</span>
+                          <span className="text-lg font-black text-sky-400">{selectedMachine.active_workload_hours} hrs</span>
+                        </div>
+                        <div className="bg-slate-800 p-3 rounded border border-slate-700">
+                          <span className="text-[10px] text-slate-400 uppercase block">Active Ops / Jobs</span>
+                          <span className="text-lg font-black text-white">
+                            {selectedMachine.active_operations_count} / {selectedMachine.active_jobs_count}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Efficiency & Workload Trend Chart */}
+                      {effTrendData.length > 0 && (
+                        <div className="bg-slate-800/50 p-4 rounded-lg border border-slate-800">
+                          <h4 className="text-xs font-bold text-slate-300 uppercase mb-3">
+                            Efficiency Trend Across Schedule Runs ({selectedMachine.machine_id})
+                          </h4>
+                          <div className="h-44">
+                            <ResponsiveContainer width="100%" height="100%">
+                              <LineChart data={effTrendData}>
+                                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                                <XAxis dataKey="run" stroke="#94a3b8" fontSize={11} />
+                                <YAxis stroke="#94a3b8" fontSize={11} unit="%" />
+                                <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', fontSize: '12px' }} />
+                                <Line type="monotone" dataKey="efficiency" name="Efficiency %" stroke="#10b981" strokeWidth={2} dot={{ r: 3 }} />
+                              </LineChart>
+                            </ResponsiveContainer>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* History Sub-tabs */}
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-2">
+                          <button
+                            type="button"
+                            onClick={() => setMachineHistoryTab('runs')}
+                            className={`px-3 py-1.5 rounded text-xs font-bold transition ${
+                              machineHistoryTab === 'runs' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            Schedule Run History ({selectedMachine.schedule_history?.length || 0})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setMachineHistoryTab('maintenance')}
+                            className={`px-3 py-1.5 rounded text-xs font-bold transition ${
+                              machineHistoryTab === 'maintenance' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            Maintenance &amp; Breakdowns ({(selectedMachine.maintenance_history?.length || 0) + (selectedMachine.disruption_history?.length || 0)})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setMachineHistoryTab('operations')}
+                            className={`px-3 py-1.5 rounded text-xs font-bold transition ${
+                              machineHistoryTab === 'operations' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            Active Operations ({selectedMachine.active_operations?.length || 0})
+                          </button>
+                        </div>
+
+                        {machineHistoryTab === 'runs' && (
+                          <div className="overflow-x-auto max-h-64 overflow-y-auto border border-slate-800 rounded">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-slate-800 text-slate-400 uppercase text-[10px] sticky top-0">
+                                <tr>
+                                  <th className="p-2.5">Schedule</th>
+                                  <th className="p-2.5">Source</th>
+                                  <th className="p-2.5">Status</th>
+                                  <th className="p-2.5">Workload</th>
+                                  <th className="p-2.5">Ops</th>
+                                  <th className="p-2.5">Efficiency</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800">
+                                {selectedMachine.schedule_history?.map(h => (
+                                  <tr key={h.schedule_id} className="hover:bg-slate-800/50">
+                                    <td className="p-2.5 font-mono text-slate-200">{h.schedule_id}</td>
+                                    <td className="p-2.5 text-slate-300">{h.source}</td>
+                                    <td className="p-2.5">
+                                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                        h.status === 'ACTIVE' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-700 text-slate-300'
+                                      }`}>
+                                        {h.status}
+                                      </span>
+                                    </td>
+                                    <td className="p-2.5 text-sky-400 font-bold">{h.workload_hours} hrs</td>
+                                    <td className="p-2.5 text-slate-300">{h.operations_count}</td>
+                                    <td className="p-2.5 text-emerald-400 font-bold">{h.efficiency_pct}%</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {machineHistoryTab === 'maintenance' && (
+                          <div className="space-y-3 text-xs">
+                            <div>
+                              <h5 className="text-[11px] font-bold text-slate-300 uppercase mb-1.5">Scheduled Maintenance</h5>
+                              {selectedMachine.maintenance_history?.length ? (
+                                <div className="space-y-1.5">
+                                  {selectedMachine.maintenance_history.map(mt => (
+                                    <div key={mt.maintenance_id} className="bg-slate-800 p-3 rounded border border-slate-700 flex justify-between items-center">
+                                      <div>
+                                        <p className="font-bold text-white">{mt.maintenance_id} — {mt.reason}</p>
+                                        <p className="text-slate-400 text-[11px]">{mt.start_datetime} → {mt.end_datetime}</p>
+                                      </div>
+                                      <span className="px-2 py-0.5 bg-amber-500/20 text-amber-300 rounded text-[10px] font-bold">Planned</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <p className="text-slate-500 italic">No scheduled maintenance records for {selectedMachine.machine_id}.</p>
+                              )}
+                            </div>
+
+                            <div>
+                              <h5 className="text-[11px] font-bold text-slate-300 uppercase mb-1.5">Breakdown / Disruption History</h5>
+                              {selectedMachine.disruption_history?.length ? (
+                                <div className="space-y-1.5">
+                                  {selectedMachine.disruption_history.map(d => (
+                                    <div key={d.id} className="bg-rose-950/30 p-3 rounded border border-rose-500/30 flex justify-between items-center">
+                                      <div>
+                                        <p className="font-bold text-rose-300">{d.reason}</p>
+                                        <p className="text-slate-400 text-[11px]">
+                                          Window: {d.breakdown_start}h → {d.breakdown_end}h ({d.duration_hours} hrs)
+                                        </p>
+                                      </div>
+                                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                        d.resolved ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-300'
+                                      }`}>
+                                        {d.resolved ? 'Resolved' : 'Logged'}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <p className="text-slate-500 italic">No breakdown disruptions logged for {selectedMachine.machine_id}.</p>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {machineHistoryTab === 'operations' && (
+                          <div className="overflow-x-auto max-h-64 overflow-y-auto border border-slate-800 rounded">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-slate-800 text-slate-400 uppercase text-[10px] sticky top-0">
+                                <tr>
+                                  <th className="p-2.5">Op ID</th>
+                                  <th className="p-2.5">Job ID</th>
+                                  <th className="p-2.5">Seq</th>
+                                  <th className="p-2.5">Start (h)</th>
+                                  <th className="p-2.5">End (h)</th>
+                                  <th className="p-2.5">Duration</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800">
+                                {selectedMachine.active_operations?.map(op => (
+                                  <tr key={op.operation_id} className="hover:bg-slate-800/50">
+                                    <td className="p-2.5 font-mono text-slate-200">{op.operation_id}</td>
+                                    <td className="p-2.5 text-indigo-300 font-bold">{op.job_id}</td>
+                                    <td className="p-2.5 text-slate-400">#{op.operation_sequence}</td>
+                                    <td className="p-2.5 text-slate-300">{op.start_time}</td>
+                                    <td className="p-2.5 text-slate-300">{op.end_time}</td>
+                                    <td className="p-2.5 text-sky-400 font-bold">{op.processing_time} hrs</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="bg-slate-900 p-8 rounded-lg border border-slate-800 text-center text-slate-400 text-xs">
+                      {monitoringLoading ? 'Loading machine telemetry...' : 'Select a machine to inspect its efficiency, workload, and history.'}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* 7. DIGITAL TWIN */}
         {activeTab === 'twin' && (

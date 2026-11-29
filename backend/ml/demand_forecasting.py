@@ -242,7 +242,7 @@ class DemandForecaster:
             if top3[0]['feature'] in ('Lag_1_Demand', 'Rolling_7_Demand', 'Lag_7_Demand'):
                 reasons.append(f"Recent demand momentum ({rolling_avg:.0f} unit 7-day avg) is the strongest signal.")
             if any(d['feature'] == 'Month' for d in top3):
-                reasons.append(f"Month of year ({month_names.get(month_val, '')}") + " seasonal patterns are significant."
+                reasons.append(f"Month of year ({month_names.get(month_val, '')}) seasonal patterns are significant.")
             if any(d['feature'] == 'DayOfWeek' for d in top3):
                 reasons.append(f"Day-of-week effect ({day_names.get(day_of_week_val, '')}) is influencing this forecast.")
             if not reasons:

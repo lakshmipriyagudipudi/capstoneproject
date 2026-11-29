@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from backend.database.db import init_db, get_db
 from backend.database.models import (
     JobModel, MachineModel, OperationModel, CalendarModel, MaintenanceModel, DemandHistory,
-    ProductionScheduleModel, ProductionScheduleOpModel
+    ProductionScheduleModel, ProductionScheduleOpModel, DisruptionEventModel
 )
 from backend.ml.demand_forecasting import DemandForecaster
 from backend.ml.job_generation import convert_forecast_to_jobs
@@ -185,6 +185,160 @@ def update_machine(machine_id: str, mac: MachineSchema, db: Session = Depends(ge
         db_m.availability_status = mac.availability_status
     db.commit()
     return {"message": "Machine updated in database", "machine_id": machine_id}
+
+MACHINE_DESCRIPTIONS = {
+    "M01": "High-speed surface-mount (SMT) and through-hole PCB population cell. Handles solder paste printing, component placement, and reflow soldering for core electronics boards.",
+    "M02": "Precision optical alignment and display lamination cell. Bonds OLED/LCD panels to device chassis with automated torque-controlled fastening and dust-free sealing.",
+    "M03": "Automated lithium-ion cell seating, adhesive dispensing, and BMS connector-crimping station with thermal safety verification.",
+    "M04": "Clean-zone micro-optics mounting and calibration station. Installs multi-lens camera modules and performs autofocus/OIS alignment checks.",
+    "M05": "Automated functional and burn-in test bench. Executes power-on self-tests, RF/connectivity diagnostics, and electrical load verification.",
+    "M06": "Computer-vision AOI and cosmetic/dimensional quality gate. Verifies tolerances, surface finish, and compliance before final packaging.",
+    "M07": "Automated kitting, protective insert placement, serialized barcode labeling, and shrink-wrap/carton sealing line for finished goods.",
+}
+
+@app.get("/api/machines/monitoring")
+def get_machines_monitoring(db: Session = Depends(get_db)):
+    """
+    Returns detailed per-machine monitoring telemetry:
+    - Machine description & profile
+    - Active & queued workloads
+    - Active, average, and peak efficiencies
+    - Historical schedule runs, maintenance windows, and breakdown disruptions
+    """
+    machines = db.query(MachineModel).all()
+    all_schedules = db.query(ProductionScheduleModel).order_by(ProductionScheduleModel.created_at.desc()).all()
+    active_schedule = next((s for s in all_schedules if s.status == "ACTIVE"), None)
+
+    all_schedule_ops = db.query(ProductionScheduleOpModel).all()
+    ops_by_schedule = {}
+    for op in all_schedule_ops:
+        ops_by_schedule.setdefault(op.schedule_id, []).append(op)
+
+    queued_ops = db.query(OperationModel).all()
+    queued_by_machine = {}
+    for op in queued_ops:
+        queued_by_machine.setdefault(op.machine_id, []).append(op)
+
+    maint_records = db.query(MaintenanceModel).all()
+    maint_by_machine = {}
+    for m in maint_records:
+        maint_by_machine.setdefault(m.machine_id, []).append(m)
+
+    disruptions = db.query(DisruptionEventModel).order_by(DisruptionEventModel.id.desc()).all()
+    disruptions_by_machine = {}
+    for d in disruptions:
+        disruptions_by_machine.setdefault(d.machine_id, []).append(d)
+
+    active_ops_all = ops_by_schedule.get(active_schedule.schedule_id, []) if active_schedule else []
+    total_active_processing = sum(op.processing_time for op in active_ops_all)
+    active_makespan = active_schedule.makespan if active_schedule and active_schedule.makespan > 0 else 0.0
+
+    machine_details = []
+    for mac in machines:
+        m_id = mac.machine_id
+        m_active_ops = sorted(
+            [op for op in active_ops_all if op.machine_id == m_id],
+            key=lambda x: x.start_time
+        )
+        active_workload = round(sum(op.processing_time for op in m_active_ops), 2)
+        active_eff = round((active_workload / active_makespan) * 100, 1) if active_makespan > 0 else 0.0
+        workload_share = round((active_workload / total_active_processing) * 100, 1) if total_active_processing > 0 else 0.0
+
+        m_queued = queued_by_machine.get(m_id, [])
+        queued_workload = round(sum(op.processing_time for op in m_queued), 2)
+
+        schedule_history = []
+        eff_values = []
+        for s in all_schedules:
+            s_ops = [op for op in ops_by_schedule.get(s.schedule_id, []) if op.machine_id == m_id]
+            s_busy = round(sum(op.processing_time for op in s_ops), 2)
+            s_eff = round((s_busy / s.makespan) * 100, 1) if s.makespan and s.makespan > 0 else 0.0
+            eff_values.append(s_eff)
+            schedule_history.append({
+                "schedule_id": s.schedule_id,
+                "created_at": s.created_at,
+                "status": s.status,
+                "source": s.source,
+                "makespan": round(s.makespan, 2) if s.makespan else 0.0,
+                "workload_hours": s_busy,
+                "operations_count": len(s_ops),
+                "efficiency_pct": s_eff,
+            })
+
+        avg_eff = round(sum(eff_values) / len(eff_values), 1) if eff_values else 0.0
+        peak_eff = round(max(eff_values), 1) if eff_values else 0.0
+
+        machine_details.append({
+            "machine_id": m_id,
+            "machine_name": mac.machine_name,
+            "machine_type": mac.machine_type,
+            "availability_status": mac.availability_status,
+            "capacity": mac.capacity,
+            "description": MACHINE_DESCRIPTIONS.get(
+                m_id,
+                f"{mac.machine_type} workstation cell executing scheduled manufacturing operations."
+            ),
+            "active_workload_hours": active_workload,
+            "active_operations_count": len(m_active_ops),
+            "active_jobs_count": len(set(op.job_id for op in m_active_ops)),
+            "workload_share_pct": workload_share,
+            "queued_operations_count": len(m_queued),
+            "queued_workload_hours": queued_workload,
+            "active_efficiency_pct": active_eff,
+            "avg_efficiency_pct": avg_eff,
+            "peak_efficiency_pct": peak_eff,
+            "active_operations": [
+                {
+                    "operation_id": op.operation_id,
+                    "job_id": op.job_id,
+                    "operation_sequence": op.operation_sequence,
+                    "start_time": round(op.start_time, 2),
+                    "end_time": round(op.end_time, 2),
+                    "processing_time": round(op.processing_time, 2),
+                }
+                for op in m_active_ops
+            ],
+            "schedule_history": schedule_history,
+            "maintenance_history": [
+                {
+                    "maintenance_id": mt.maintenance_id,
+                    "start_datetime": mt.start_datetime,
+                    "end_datetime": mt.end_datetime,
+                    "reason": mt.reason or "Scheduled Maintenance",
+                }
+                for mt in maint_by_machine.get(m_id, [])
+            ],
+            "disruption_history": [
+                {
+                    "id": d.id,
+                    "breakdown_start": d.breakdown_start,
+                    "breakdown_end": d.breakdown_end,
+                    "duration_hours": round(d.breakdown_end - d.breakdown_start, 2),
+                    "reason": d.reason,
+                    "resolved": d.resolved,
+                }
+                for d in disruptions_by_machine.get(m_id, [])
+            ],
+        })
+
+    bottleneck = max(machine_details, key=lambda x: x["active_efficiency_pct"])["machine_id"] if machine_details else "N/A"
+    avg_active_eff = round(
+        sum(m["active_efficiency_pct"] for m in machine_details) / len(machine_details), 1
+    ) if machine_details else 0.0
+
+    return {
+        "summary": {
+            "total_machines": len(machine_details),
+            "total_active_workload_hours": round(total_active_processing, 2),
+            "avg_active_efficiency_pct": avg_active_eff,
+            "bottleneck_machine_id": bottleneck,
+            "total_maintenance_events": len(maint_records),
+            "total_disruptions": len(disruptions),
+            "active_schedule_id": active_schedule.schedule_id if active_schedule else None,
+            "active_makespan": round(active_makespan, 2),
+        },
+        "machines": machine_details,
+    }
 
 @app.get("/api/operations")
 def get_operations(db: Session = Depends(get_db)):
@@ -597,12 +751,95 @@ def get_full_results(db: Session = Depends(get_db)):
     forecaster = DemandForecaster(demand_path)
     fc_res = forecaster.train_and_evaluate()
     fc_res["future_forecast"] = forecaster.predict_future_demand()
+    fc_res["explanation"] = forecaster.explain_forecast()
     
     cal_engine = CalendarEngine()
     cal_engine.load_calendar_and_maintenance()
     
     sim = SimPyDigitalTwin(active_s["schedule"], jobs, macs, cal_engine)
     sim_res = sim.run_simulation()
+
+    # Operational Forecast: translate predicted demand into projected machine utilization & schedule forecast
+    proj_jobs, proj_ops = convert_forecast_to_jobs(fc_res["future_forecast"])
+    if proj_ops:
+        proj_sched_res = CPSATScheduler(proj_jobs, proj_ops, macs, cal_engine, time_limit_seconds=3).solve()
+        proj_makespan = round(float(proj_sched_res.get("makespan", 0.0)), 1)
+        proj_schedule_ops = proj_sched_res.get("schedule", [])
+    else:
+        proj_makespan = 0.0
+        proj_schedule_ops = []
+
+    proj_busy_by_machine = {}
+    proj_ops_by_machine = {}
+    for op in proj_ops:
+        m_id = op["Machine_ID"]
+        proj_busy_by_machine[m_id] = proj_busy_by_machine.get(m_id, 0.0) + op["Processing_Time"]
+        proj_ops_by_machine[m_id] = proj_ops_by_machine.get(m_id, 0) + 1
+
+    machine_utilization_forecast = []
+    for m in macs:
+        m_id = m["Machine_ID"]
+        proj_hrs = round(proj_busy_by_machine.get(m_id, 0.0), 2)
+        proj_op_cnt = proj_ops_by_machine.get(m_id, 0)
+        proj_util = round((proj_hrs / proj_makespan) * 100, 1) if proj_makespan > 0 else 0.0
+        curr_util = round(float(sim_res.get("machine_utilization", {}).get(m_id, 0.0)), 1)
+        delta_util = round(proj_util - curr_util, 1)
+        if proj_hrs == 0:
+            load_status = "Idle (No Forecasted Ops)"
+        elif proj_util >= 50:
+            load_status = "High Load"
+        elif proj_util >= 20:
+            load_status = "Moderate Load"
+        else:
+            load_status = "Light Load"
+
+        machine_utilization_forecast.append({
+            "machine_id": m_id,
+            "machine_name": m["Machine_Name"],
+            "machine_type": m["Machine_Type"],
+            "projected_workload_hours": proj_hrs,
+            "projected_operations_count": proj_op_cnt,
+            "projected_utilization_pct": proj_util,
+            "current_utilization_pct": curr_util,
+            "utilization_delta_pct": delta_util,
+            "load_status": load_status,
+        })
+
+    proj_bottleneck = (
+        max(machine_utilization_forecast, key=lambda x: x["projected_utilization_pct"])["machine_id"]
+        if machine_utilization_forecast else "N/A"
+    )
+    proj_avg_util = round(
+        sum(x["projected_utilization_pct"] for x in machine_utilization_forecast) / len(machine_utilization_forecast), 1
+    ) if machine_utilization_forecast else 0.0
+    total_forecast_units = sum(fc_res["future_forecast"].values())
+    total_proj_work_hrs = round(sum(op["Processing_Time"] for op in proj_ops), 1)
+    curr_makespan = round(float(active_s.get("makespan", 0.0)), 1)
+    est_shift_days = round(proj_makespan / 24.0, 1) if proj_makespan > 0 else 0.0
+
+    fc_res["operational_forecast"] = {
+        "schedule_forecast": {
+            "total_forecasted_units": total_forecast_units,
+            "projected_jobs_count": len(proj_jobs),
+            "projected_operations_count": len(proj_ops),
+            "projected_total_work_hours": total_proj_work_hrs,
+            "projected_makespan_hrs": proj_makespan,
+            "current_makespan_hrs": curr_makespan,
+            "makespan_delta_hrs": round(proj_makespan - curr_makespan, 1),
+            "estimated_calendar_days": est_shift_days,
+            "projected_avg_utilization_pct": proj_avg_util,
+            "projected_bottleneck_machine": proj_bottleneck,
+            "summary": (
+                f"To fulfill the forecasted {total_forecast_units} units ({len(proj_jobs)} batched jobs, "
+                f"{len(proj_ops)} operations totaling {total_proj_work_hrs} machine-hours), the calendar-aware "
+                f"CP-SAT schedule is projected to take {proj_makespan} hrs (~{est_shift_days} calendar days) "
+                f"with {proj_bottleneck} as the primary bottleneck cell."
+            ),
+            "projected_jobs": proj_jobs,
+            "projected_schedule": proj_schedule_ops[:18],
+        },
+        "machine_utilization_forecast": machine_utilization_forecast,
+    }
     
     ai_assistant = AIProductionAssistant(active_s["schedule"], jobs, macs, sim_res)
     insights = ai_assistant.generate_insights()
